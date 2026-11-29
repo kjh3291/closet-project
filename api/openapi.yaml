@@ -1,0 +1,40 @@
+openapi: 3.0.3
+info:
+  title: Closet API
+  version: 0.1.0
+  description: 캠퍼스 센서 기온 기반 옷차림 추천 서비스 API 명세 (기준 문서)
+servers:
+  - url: https://<vercel-domain>/v1
+paths:
+  /sensors/readings:
+    post:
+      summary: 앱에서 수집한 BLE 센서 측정값 업로드
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SensorReading'
+      responses:
+        '201':
+          description: 저장 완료
+  /recommendations:
+    get:
+      summary: 현재 기온 기반 옷차림 추천 조회
+      parameters:
+        - in: query
+          name: sensorId
+          schema: { type: string }
+      responses:
+        '200':
+          description: 추천 결과
+components:
+  schemas:
+    SensorReading:
+      type: object
+      required: [sensorId, temperature, measuredAt]
+      properties:
+        sensorId: { type: string }
+        temperature: { type: number, description: 섭씨 기온 }
+        humidity: { type: number }
+        measuredAt: { type: string, format: date-time }
