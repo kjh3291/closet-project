@@ -1,40 +1,894 @@
 openapi: 3.0.3
 info:
-  title: Closet API
-  version: 0.1.0
-  description: 캠퍼스 센서 기온 기반 옷차림 추천 서비스 API 명세 (기준 문서)
+  title: 캠퍼스 옷장 API
+  version: 0.2.0
+  description: |
+    오픈소스개발프로젝트 3조 캠퍼스 옷장 API 명세. **이 파일이 API의 유일한 기준이다.**
+    근거: 통합 설계 문서(2026-11-29) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
+
+    공통 규칙
+    - 요청·응답은 JSON(UTF-8), 필드 이름은 snake_case
+    - 시간은 ISO 8601 UTC. 하루 한도는 한국 시간(Asia/Seoul) 날짜 기준
+    - 기온은 소수 둘째 자리(℃), 보정값은 0.5 단위, 포인트는 정수
+    - 수집·교환은 앱이 만든 request_id(UUID v4)를 보낸다. 같은 번호·같은 내용이면 처음 응답을 그대로 돌려준다
+    - [팀 확인] 표시는 아직 확정되지 않은 값이다
 servers:
-  - url: https://<vercel-domain>/v1
+  - url: https://{project}.vercel.app
+    variables:
+      project:
+        default: closet-server
+  - url: http://localhost:4010
+    description: Prism 가짜 서버 (npx @stoplight/prism-cli mock api/openapi.yaml)
+tags:
+  - name: user
+  - name: recommend
+  - name: collect
+  - name: closet
+  - name: reward
+  - name: admin
+  - name: internal
+security:
+  - userToken: []
+
 paths:
-  /sensors/readings:
+  /v1/users:
     post:
-      summary: 앱에서 수집한 BLE 센서 측정값 업로드
+      tags: [user]
+      operationId: createUser
+      summary: A1 익명 사용자 생성, 토큰 발급, 기본 의복 지급 (FR-01, FR-13)
+      security: []
+      responses:
+        '201':
+          description: 생성됨. token은 이 응답에서만 받을 수 있다
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, token, default_items]
+                properties:
+                  user_id: { type: string, format: uuid }
+                  token: { type: string, example: ck_live_xxxxxxxx }
+                  default_items:
+                    type: array
+                    items: { type: string }
+                    example: [coat_basic_01, knit_basic_01, pants_slacks_01, scarf_gray_01]
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/me/profile:
+    put:
+      tags: [user]
+      operationId: updateProfile
+      summary: A2 BMI 구간과 선호 스타일 저장 (FR-01). 키·체중은 보내지 않는다
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SensorReading'
+              type: object
+              required: [bmi_band, styles]
+              properties:
+                bmi_band: { $ref: '#/components/schemas/BmiBand' }
+                styles: { $ref: '#/components/schemas/Styles' }
       responses:
-        '201':
-          description: 저장 완료
-  /recommendations:
+        '200':
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bmi_band, styles, bmi_offset_c]
+                properties:
+                  bmi_band: { $ref: '#/components/schemas/BmiBand' }
+                  styles: { $ref: '#/components/schemas/Styles' }
+                  bmi_offset_c: { type: number, enum: [-1.0, 0, 1.0], example: -1.0 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/me:
     get:
-      summary: 현재 기온 기반 옷차림 추천 조회
+      tags: [user]
+      operationId: getMe
+      summary: A3 내 정보, 포인트 잔액, 오늘 적립 (FR-11)
+      responses:
+        '200':
+          description: 내 정보
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, bmi_band, styles, feedback_offset_c, balance, today_collect_points, daily_cap]
+                properties:
+                  user_id: { type: string, format: uuid }
+                  bmi_band: { $ref: '#/components/schemas/BmiBandNullable' }
+                  styles: { $ref: '#/components/schemas/Styles' }
+                  feedback_offset_c: { $ref: '#/components/schemas/FeedbackOffset' }
+                  balance: { type: integer, example: 1350 }
+                  today_collect_points: { type: integer, example: 200 }
+                  daily_cap: { type: integer, example: 300 }
+                  feedback_rewarded_today: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/recommendation:
+    get:
+      tags: [recommend]
+      operationId: getRecommendation
+      summary: A4 체감 기온과 옷 추천 (FR-07, FR-08, FR-10)
+      description: |
+        체감 기온 = 센서 기온 + BMI 보정 + 피드백 보정.
+        300m 안 가장 가까운 신선한 센서(NEAREST) → 없으면 신선한 센서 중앙값(CAMPUS_MEDIAN) → 없으면 NONE.
+        위치를 보내지 않으면 CAMPUS_MEDIAN. NONE이면 band와 outfit은 null.
       parameters:
-        - in: query
-          name: sensorId
-          schema: { type: string }
+        - { in: query, name: lat, schema: { type: number, example: 36.6283 } }
+        - { in: query, name: lng, schema: { type: number, example: 127.4562 } }
       responses:
         '200':
           description: 추천 결과
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recommendation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/map:
+    get:
+      tags: [recommend]
+      operationId: getMap
+      summary: A5 센서 지도 상태 (FR-06)
+      responses:
+        '200':
+          description: 센서 34곳 상태
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [synced_at, delayed, sensors]
+                properties:
+                  synced_at: { type: string, format: date-time, nullable: true }
+                  delayed: { type: boolean, description: 동기화가 5분 넘게 실패하면 true }
+                  sensors:
+                    type: array
+                    items: { $ref: '#/components/schemas/MapSensor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/collections:
+    post:
+      tags: [collect]
+      operationId: createCollection
+      summary: A6 수집 업로드·검증, 포인트 적립 (FR-04, FR-11)
+      description: |
+        검증 순서(처음 걸린 오류를 돌려준다):
+        1 토큰(401 UNAUTHORIZED) → 2 같은 request_id 다른 내용(409 REQUEST_ID_CONFLICT) →
+        3 필수 필드·형식(400 INVALID_FIELD) → 4 등록된 활성 센서(404 UNKNOWN_SENSOR) →
+        5 기온·eCO2 모두 0(422 SENSOR_READ_FAIL) → 6 기온 -30~50℃(400 OUT_OF_RANGE) →
+        7 측정 시각 10분 이내, 1분 넘게 미래 아님(400 STALE_PACKET) → 8 rssi -80dBm 이상(422 WEAK_SIGNAL).
+        같은 request_id·같은 내용이면 처음 응답을 그대로 돌려준다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollectionRequest' }
+      responses:
+        '201':
+          description: 저장됨 (points_earned가 0일 수 있음)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollectionResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/feedback:
+    post:
+      tags: [recommend]
+      operationId: createFeedback
+      summary: A7 체감 피드백 (FR-09). 여러 번 보낼 수 있지만 포인트는 하루 한 번
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [feel, band, feel_temp_c]
+              properties:
+                feel: { type: string, enum: [COLD, OK, HOT], description: 'COLD -0.5℃, OK 0, HOT +0.5℃' }
+                band: { $ref: '#/components/schemas/Band' }
+                feel_temp_c: { type: number, example: 1.60 }
+      responses:
+        '200':
+          description: 반영됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [feedback_offset_c, points_earned]
+                properties:
+                  feedback_offset_c: { $ref: '#/components/schemas/FeedbackOffset' }
+                  points_earned: { type: integer, enum: [0, 20] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/closet:
+    get:
+      tags: [closet]
+      operationId: getCloset
+      summary: A8 가진 의복과 착용 상태 (FR-13)
+      responses:
+        '200':
+          description: 옷장
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, wearing, next_milestone]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ClosetItem' }
+                  wearing: { $ref: '#/components/schemas/Wearing' }
+                  next_milestone:
+                    type: object
+                    nullable: true
+                    description: 수집 5·10·20회 의복 지급. 모두 받았으면 null
+                    properties:
+                      collections: { type: integer, example: 10 }
+                      remaining: { type: integer, example: 3 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/closet/wearing:
+    put:
+      tags: [closet]
+      operationId: putWearing
+      summary: A9 칸별 착용 저장 (FR-13). 가지지 않은 의복이면 403
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slot, item_id]
+              properties:
+                slot: { $ref: '#/components/schemas/Slot' }
+                item_id: { type: string, nullable: true, description: null이면 그 칸을 비운다, example: padding_short_01 }
+      responses:
+        '200':
+          description: 저장 후 착용 상태
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wearing]
+                properties:
+                  wearing: { $ref: '#/components/schemas/Wearing' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/points:
+    get:
+      tags: [reward]
+      operationId: listPoints
+      summary: A10 포인트 내역 (FR-11)
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        '200':
+          description: 최신순 내역
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balance, entries]
+                properties:
+                  balance: { type: integer }
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/PointEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/rewards:
+    get:
+      tags: [reward]
+      operationId: listRewards
+      summary: A11 쿠폰 품목 (판매 중인 것만) (FR-12)
+      responses:
+        '200':
+          description: 품목 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rewards]
+                properties:
+                  rewards:
+                    type: array
+                    items: { $ref: '#/components/schemas/Reward' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/redemptions:
+    post:
+      tags: [reward]
+      operationId: createRedemption
+      summary: A12 쿠폰 교환 (FR-12). 잔액·수량이 부족하면 409
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, reward_id]
+              properties:
+                request_id: { type: string, format: uuid }
+                reward_id: { type: integer, example: 1 }
+      responses:
+        '201':
+          description: 쿠폰 발급
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [coupon_id, code, reward_name, expires_at, balance]
+                properties:
+                  coupon_id: { type: string, format: uuid }
+                  code: { type: string, pattern: '^[0-9A-Z]{8}$', example: 7KQ2M9XA }
+                  reward_name: { type: string, example: 학생식당 아침밥 }
+                  expires_at: { type: string, format: date-time, example: '2026-12-10T14:59:59Z' }
+                  balance: { type: integer, example: 350 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/coupons:
+    get:
+      tags: [reward]
+      operationId: listCoupons
+      summary: A13 내 쿠폰함 (FR-12)
+      responses:
+        '200':
+          description: 쿠폰 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [coupons]
+                properties:
+                  coupons:
+                    type: array
+                    items: { $ref: '#/components/schemas/Coupon' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/admin/sensors:
+    get:
+      tags: [admin]
+      operationId: adminListSensors
+      summary: B1 센서별 최신값·신선도, 동기화 상태 (FR-15)
+      security: [{ adminJwt: [] }]
+      responses:
+        '200':
+          description: 센서 상태
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sync, sensors]
+                properties:
+                  sync: { $ref: '#/components/schemas/SyncStatus' }
+                  sensors:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminSensor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/users:
+    get:
+      tags: [admin]
+      operationId: adminListUsers
+      summary: B2 사용자별 수집 수·포인트 (FR-16)
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: query, name: include_test, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: 사용자 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [users]
+                properties:
+                  users:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/users/{id}/points:
+    get:
+      tags: [admin]
+      operationId: adminUserPoints
+      summary: B3 한 사용자의 포인트 내역 (FR-16)
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 포인트 내역
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, balance, entries]
+                properties:
+                  user_id: { type: string, format: uuid }
+                  balance: { type: integer }
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/PointEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/admin/rewards:
+    get:
+      tags: [admin]
+      operationId: adminListRewards
+      summary: B4 쿠폰 품목 전체(판매 중지 포함) (FR-17)
+      security: [{ adminJwt: [] }]
+      responses:
+        '200':
+          description: 품목 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rewards]
+                properties:
+                  rewards:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminReward' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      operationId: adminCreateReward
+      summary: B5 품목 추가 (FR-17)
+      security: [{ adminJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RewardInput' }
+      responses:
+        '201':
+          description: 추가됨
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminReward' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/rewards/{id}:
+    patch:
+      tags: [admin]
+      operationId: adminUpdateReward
+      summary: B6 품목 수정(포인트, 수량, 판매 중지) — 바꿀 항목만 보낸다 (FR-17)
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                name: { type: string }
+                cost: { type: integer, minimum: 1, example: 1000 }
+                stock: { type: integer, minimum: 0, example: 50 }
+                valid_days: { type: integer, minimum: 1, example: 7 }
+                active: { type: boolean, example: true }
+      responses:
+        '200':
+          description: 수정됨
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminReward' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/admin/stats:
+    get:
+      tags: [admin]
+      operationId: adminStats
+      summary: B7 기간별 수집·참여·피드백·쿠폰 통계 (FR-18). 테스트 계정 제외
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: query, name: from, required: true, schema: { type: string, format: date, example: '2026-12-01' } }
+        - { in: query, name: to, required: true, schema: { type: string, format: date, example: '2026-12-13' } }
+      responses:
+        '200':
+          description: 날짜별 통계 (한국 시간 기준 날짜)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [days]
+                properties:
+                  days:
+                    type: array
+                    items: { $ref: '#/components/schemas/DailyStat' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /internal/jobs/sync:
+    post:
+      tags: [internal]
+      operationId: jobSync
+      summary: C1 연구실 데이터 동기화 (FR-05). Supabase Cron이 1분마다 호출
+      security: [{ jobSecret: [] }]
+      responses:
+        '200':
+          description: 동기화 결과
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, inserted, dropped]
+                properties:
+                  ok: { type: boolean }
+                  inserted: { type: integer }
+                  dropped: { $ref: '#/components/schemas/Dropped' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /internal/jobs/expire-coupons:
+    post:
+      tags: [internal]
+      operationId: jobExpireCoupons
+      summary: C2 유효기간 지난 쿠폰 만료 처리 (FR-12). 매일 실행
+      security: [{ jobSecret: [] }]
+      responses:
+        '200':
+          description: 처리 결과
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expired]
+                properties:
+                  expired: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
 components:
+  securitySchemes:
+    userToken:
+      type: http
+      scheme: bearer
+      description: POST /v1/users로 받은 익명 토큰. 서버는 해시만 저장
+    adminJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase Auth 관리자 계정의 JWT. 관리자 역할이 없으면 403
+    jobSecret:
+      type: apiKey
+      in: header
+      name: X-Job-Secret
+      description: 정기 작업 비밀값 (헤더 이름은 [팀 확인])
+
   schemas:
-    SensorReading:
+    BmiBand:
+      type: string
+      enum: [THIN, NORMAL, HEAVY]
+      description: 'THIN(BMI 18.5 미만) -1.0℃ / NORMAL 0 / HEAVY(25 이상) +1.0℃ [팀 확인]'
+    BmiBandNullable:
+      type: string
+      enum: [THIN, NORMAL, HEAVY]
+      nullable: true
+      description: 시작 설정 전이면 null
+    Style:
+      type: string
+      enum: [CASUAL, MINIMAL, STREET, SPORTY]
+    Styles:
+      type: array
+      minItems: 1
+      maxItems: 3
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/Style' }
+    Band:
+      type: string
+      enum: [B1, B2, B3, B4, B5, B6]
+      description: 'B1 <-5, B2 -5~0, B3 0~5, B4 5~10, B5 10~15, B6 >=15 (℃, 아래 포함·위 미포함)'
+    Slot:
+      type: string
+      enum: [OUTER, TOP, BOTTOM, ACC]
+    FeedbackOffset:
+      type: number
+      minimum: -3.0
+      maximum: 3.0
+      multipleOf: 0.5
+      example: -0.5
+    SensorFreshness:
+      type: string
+      enum: [FRESH, STALE, NO_DATA]
+      description: FRESH는 측정 1시간 이내
+    DataFrom:
+      type: string
+      enum: [LAB, APP]
+
+    Recommendation:
       type: object
-      required: [sensorId, temperature, measuredAt]
+      required: [source, adjustments, feel_temp_c, band, outfit]
       properties:
-        sensorId: { type: string }
-        temperature: { type: number, description: 섭씨 기온 }
-        humidity: { type: number }
-        measuredAt: { type: string, format: date-time }
+        source:
+          type: object
+          required: [type]
+          properties:
+            type: { type: string, enum: [NEAREST, CAMPUS_MEDIAN, NONE] }
+            sensor_id: { type: string, nullable: true, example: S12 }
+            name: { type: string, nullable: true, example: 사회과학대 입구 }
+            distance_m: { type: integer, nullable: true, example: 48 }
+            temperature_c: { type: number, nullable: true, example: 3.10 }
+            measured_at: { type: string, format: date-time, nullable: true }
+            from: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
+        adjustments:
+          type: object
+          required: [bmi_c, feedback_c]
+          properties:
+            bmi_c: { type: number, example: -1.0 }
+            feedback_c: { type: number, example: -0.5 }
+        feel_temp_c: { type: number, nullable: true, example: 1.60 }
+        band: { allOf: [{ $ref: '#/components/schemas/Band' }], nullable: true }
+        outfit:
+          type: array
+          nullable: true
+          items: { $ref: '#/components/schemas/OutfitItem' }
+        message: { type: string, example: 아침저녁으로 쌀쌀해요. 코트에 목도리를 챙겨요. }
+    OutfitItem:
+      type: object
+      required: [slot, item_id, name, owned]
+      properties:
+        slot: { $ref: '#/components/schemas/Slot' }
+        item_id: { type: string, nullable: true, description: B6은 OUTER가 null일 수 있다, example: coat_wool_01 }
+        name: { type: string, nullable: true, example: 울 코트 }
+        owned: { type: boolean }
+
+    MapSensor:
+      type: object
+      required: [id, name, lat, lng, state]
+      properties:
+        id: { type: string, example: S12 }
+        name: { type: string, example: 사회과학대 입구 }
+        lat: { type: number, example: 36.6284 }
+        lng: { type: number, example: 127.4560 }
+        temperature_c: { type: number, nullable: true, example: 3.10 }
+        measured_at: { type: string, format: date-time, nullable: true }
+        state: { $ref: '#/components/schemas/SensorFreshness' }
+
+    CollectionRequest:
+      type: object
+      required: [request_id, sensor_id, temperature_c, eco2_ppm, measured_at, rssi, lab_sent]
+      properties:
+        request_id: { type: string, format: uuid }
+        sensor_id: { type: string, example: S12 }
+        temperature_c: { type: number, minimum: -30, maximum: 50, example: 3.12 }
+        eco2_ppm: { type: integer, minimum: 0, example: 612 }
+        measured_at: { type: string, format: date-time, example: '2026-12-03T00:12:30Z' }
+        rssi: { type: integer, maximum: 0, example: -67, description: dBm. -80 미만이면 422 WEAK_SIGNAL }
+        lab_sent: { type: boolean, description: 앱의 연구실 전송 성공 여부(기록만 함) }
+    CollectionResult:
+      type: object
+      required: [collection_id, band, feel_temp_c, points_earned, points_reason, today_collect_points, daily_cap, balance, new_items]
+      properties:
+        collection_id: { type: string, format: uuid }
+        band: { $ref: '#/components/schemas/Band' }
+        feel_temp_c: { type: number, example: 1.62 }
+        points_earned: { type: integer, enum: [0, 100] }
+        points_reason: { type: string, enum: [OK, SAME_SENSOR_WITHIN_HOUR, DAILY_CAP] }
+        today_collect_points: { type: integer, example: 200 }
+        daily_cap: { type: integer, example: 300 }
+        balance: { type: integer, example: 1350 }
+        new_items:
+          type: array
+          items:
+            type: object
+            required: [item_id, name]
+            properties:
+              item_id: { type: string, example: padding_short_01 }
+              name: { type: string, example: 숏패딩 }
+
+    ClosetItem:
+      type: object
+      required: [item_id, name, slot, style, source]
+      properties:
+        item_id: { type: string, example: coat_wool_01 }
+        name: { type: string, example: 울 코트 }
+        slot: { $ref: '#/components/schemas/Slot' }
+        style: { $ref: '#/components/schemas/Style' }
+        source: { type: string, enum: [DEFAULT, MILESTONE] }
+    Wearing:
+      type: object
+      required: [OUTER, TOP, BOTTOM, ACC]
+      properties:
+        OUTER: { type: string, nullable: true }
+        TOP: { type: string, nullable: true }
+        BOTTOM: { type: string, nullable: true }
+        ACC: { type: string, nullable: true }
+
+    PointEntry:
+      type: object
+      required: [id, amount, reason, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        amount: { type: integer, description: 차감은 음수, example: 100 }
+        reason: { type: string, enum: [COLLECT, FEEDBACK, REDEEM, REFUND] }
+        ref_id: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    Reward:
+      type: object
+      required: [id, name, cost, stock, valid_days]
+      properties:
+        id: { type: integer, example: 1 }
+        name: { type: string, example: 학생식당 아침밥 }
+        cost: { type: integer, example: 1000 }
+        stock: { type: integer, minimum: 0, example: 50 }
+        valid_days: { type: integer, example: 7 }
+    AdminReward:
+      allOf:
+        - $ref: '#/components/schemas/Reward'
+        - type: object
+          required: [active, issued_count]
+          properties:
+            active: { type: boolean }
+            issued_count: { type: integer }
+    RewardInput:
+      type: object
+      required: [name, cost, stock, valid_days]
+      properties:
+        name: { type: string }
+        cost: { type: integer, minimum: 1 }
+        stock: { type: integer, minimum: 0 }
+        valid_days: { type: integer, minimum: 1 }
+        active: { type: boolean, default: true }
+    Coupon:
+      type: object
+      required: [coupon_id, code, reward_name, status, expires_at, created_at]
+      properties:
+        coupon_id: { type: string, format: uuid }
+        code: { type: string, example: 7KQ2M9XA }
+        reward_name: { type: string }
+        status: { type: string, enum: [ISSUED, EXPIRED] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    Dropped:
+      type: object
+      required: [stale, duplicate, zero]
+      properties:
+        stale: { type: integer, example: 3 }
+        duplicate: { type: integer, example: 12 }
+        zero: { type: integer, example: 1 }
+        out_of_range: { type: integer, example: 0 }
+    SyncStatus:
+      type: object
+      required: [last_success_at, last_error, dropped]
+      properties:
+        last_success_at: { type: string, format: date-time, nullable: true }
+        last_error: { type: string, nullable: true }
+        dropped: { $ref: '#/components/schemas/Dropped' }
+    AdminSensor:
+      type: object
+      required: [id, name, state, collections_today]
+      properties:
+        id: { type: string, example: S12 }
+        name: { type: string }
+        temperature_c: { type: number, nullable: true }
+        measured_at: { type: string, format: date-time, nullable: true }
+        from: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
+        state: { $ref: '#/components/schemas/SensorFreshness' }
+        collections_today: { type: integer, example: 14 }
+    AdminUser:
+      type: object
+      required: [user_id, collections, balance, created_at]
+      properties:
+        user_id: { type: string, format: uuid }
+        collections: { type: integer }
+        balance: { type: integer }
+        is_test: { type: boolean }
+        created_at: { type: string, format: date-time }
+    DailyStat:
+      type: object
+      required: [date, collections, active_users, feedback, coupons_issued]
+      properties:
+        date: { type: string, format: date }
+        collections: { type: integer }
+        active_users: { type: integer }
+        feedback:
+          type: object
+          description: 구간별 COLD/OK/HOT 수
+          additionalProperties:
+            type: object
+            properties:
+              COLD: { type: integer }
+              OK: { type: integer }
+              HOT: { type: integer }
+          example: { B3: { COLD: 5, OK: 12, HOT: 1 } }
+        coupons_issued: { type: integer }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_FIELD
+                - OUT_OF_RANGE
+                - STALE_PACKET
+                - UNAUTHORIZED
+                - FORBIDDEN
+                - UNKNOWN_SENSOR
+                - NOT_FOUND
+                - REQUEST_ID_CONFLICT
+                - INSUFFICIENT_POINTS
+                - OUT_OF_STOCK
+                - SENSOR_READ_FAIL
+                - WEAK_SIGNAL
+                - INTERNAL
+            message: { type: string, example: 센서에 더 가까이 가 주세요 }
+
+  responses:
+    BadRequest:
+      description: INVALID_FIELD / OUT_OF_RANGE / STALE_PACKET
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: INVALID_FIELD, message: sensor_id가 없습니다 } }
+    Unauthorized:
+      description: UNAUTHORIZED — 토큰 없음 또는 잘못된 토큰
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: UNAUTHORIZED, message: 다시 시작해 주세요 } }
+    Forbidden:
+      description: FORBIDDEN — 관리자 권한 없음, 가지지 않은 의복 착용
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: FORBIDDEN, message: 권한이 없습니다 } }
+    NotFound:
+      description: UNKNOWN_SENSOR / NOT_FOUND
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: UNKNOWN_SENSOR, message: 등록되지 않은 센서입니다 } }
+    Conflict:
+      description: REQUEST_ID_CONFLICT / INSUFFICIENT_POINTS / OUT_OF_STOCK
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: INSUFFICIENT_POINTS, message: 포인트가 부족해요 } }
+    Unprocessable:
+      description: SENSOR_READ_FAIL / WEAK_SIGNAL
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: WEAK_SIGNAL, message: 센서에 더 가까이 가 주세요 } }
+    Internal:
+      description: INTERNAL — 서버 오류(재시도 가능)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: INTERNAL, message: 잠시 후 다시 시도해 주세요 } }
