@@ -102,7 +102,13 @@ paths:
                 properties:
                   user_id: { type: string, format: uuid }
                   bmi_band: { $ref: '#/components/schemas/BmiBandNullable' }
-                  styles: { $ref: '#/components/schemas/Styles' }
+                  styles:
+                    type: array
+                    minItems: 0
+                    maxItems: 3
+                    uniqueItems: true
+                    description: 선호 스타일(우선순위 순). 시작 설정(A2) 전에는 빈 배열
+                    items: { $ref: '#/components/schemas/Style' }
                   bmi_offset_c: { type: number, enum: [-1.0, 0, 1.0], example: -1.0 }
                   feedback_offset_c: { $ref: '#/components/schemas/FeedbackOffset' }
                   request_offset_c: { $ref: '#/components/schemas/RequestOffset' }
