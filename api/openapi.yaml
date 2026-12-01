@@ -1,16 +1,17 @@
 openapi: 3.0.3
 info:
   title: 캠퍼스 옷장 API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     오픈소스개발프로젝트 3조 캠퍼스 옷장 API 명세. **이 파일이 API의 유일한 기준이다.**
-    근거: 통합 설계 문서(2026-11-29) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
+    근거: 통합 설계 문서(2026-11-30, 최종 제출본) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
 
     공통 규칙
     - 요청·응답은 JSON(UTF-8), 필드 이름은 snake_case
-    - 시간은 ISO 8601 UTC. 하루 한도는 한국 시간(Asia/Seoul) 날짜 기준
-    - 기온은 소수 둘째 자리(℃), 보정값은 0.5 단위, 포인트는 정수
-    - 수집·교환은 앱이 만든 request_id(UUID v4)를 보낸다. 같은 번호·같은 내용이면 처음 응답을 그대로 돌려준다
+    - 시간은 ISO 8601 UTC. 하루 한도와 통계 날짜는 한국 시간(Asia/Seoul) 기준
+    - 기온은 소수 둘째 자리(℃), 보정값과 운영자가 정하는 보정 폭(delta_c)은 0.5 단위, 포인트는 정수
+    - 수집(A6)·쿠폰 교환(A12)·맞춤 요청(A14)은 앱이 만든 request_id(UUID v4)를 보낸다.
+      같은 번호·같은 내용이면 처음 응답을 그대로 돌려주고, 같은 번호에 다른 내용이면 409 REQUEST_ID_CONFLICT
     - [팀 확인] 표시는 아직 확정되지 않은 값이다
 servers:
   - url: https://{project}.vercel.app
@@ -25,6 +26,7 @@ tags:
   - name: collect
   - name: closet
   - name: reward
+  - name: request
   - name: admin
   - name: internal
 security:
@@ -51,7 +53,7 @@ paths:
                   default_items:
                     type: array
                     items: { type: string }
-                    example: [coat_basic_01, knit_basic_01, pants_slacks_01, scarf_gray_01]
+                    example: [coat_wool_01, knit_basic_01, pants_slacks_01, scarf_gray_01]
         '500': { $ref: '#/components/responses/Internal' }
 
   /v1/me/profile:
@@ -88,7 +90,7 @@ paths:
     get:
       tags: [user]
       operationId: getMe
-      summary: A3 내 정보, 포인트 잔액, 오늘 적립 (FR-11)
+      summary: A3 내 설정, 보정값, 포인트 잔액, 오늘 수집 적립액 (FR-01, FR-11, FR-19)
       responses:
         '200':
           description: 내 정보
@@ -96,16 +98,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [user_id, bmi_band, styles, feedback_offset_c, balance, today_collect_points, daily_cap]
+                required: [user_id, bmi_band, styles, bmi_offset_c, feedback_offset_c, request_offset_c, balance, today_collect_points, daily_cap, today_feedback_done]
                 properties:
                   user_id: { type: string, format: uuid }
                   bmi_band: { $ref: '#/components/schemas/BmiBandNullable' }
                   styles: { $ref: '#/components/schemas/Styles' }
+                  bmi_offset_c: { type: number, enum: [-1.0, 0, 1.0], example: -1.0 }
                   feedback_offset_c: { $ref: '#/components/schemas/FeedbackOffset' }
+                  request_offset_c: { $ref: '#/components/schemas/RequestOffset' }
                   balance: { type: integer, example: 1350 }
                   today_collect_points: { type: integer, example: 200 }
                   daily_cap: { type: integer, example: 300 }
-                  feedback_rewarded_today: { type: boolean }
+                  today_feedback_done: { type: boolean, description: 오늘(한국 시간) 체감 피드백을 이미 보냈는지 }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /v1/recommendation:
@@ -114,9 +118,10 @@ paths:
       operationId: getRecommendation
       summary: A4 체감 기온과 옷 추천 (FR-07, FR-08, FR-10)
       description: |
-        체감 기온 = 센서 기온 + BMI 보정 + 피드백 보정.
-        300m 안 가장 가까운 신선한 센서(NEAREST) → 없으면 신선한 센서 중앙값(CAMPUS_MEDIAN) → 없으면 NONE.
-        위치를 보내지 않으면 CAMPUS_MEDIAN. NONE이면 band와 outfit은 null.
+        체감 기온 = 센서 기온 + BMI 보정 + 피드백 보정 + 맞춤 요청 보정.
+        300m 안 가장 가까운 유효 센서(NEAREST) → 없으면 캠퍼스 중앙값(CAMPUS_MEDIAN) → 없으면 NONE.
+        위치를 보내지 않으면 CAMPUS_MEDIAN. NONE이면 feel_temp_c, band, outfit은 null이고 앱은 피드백 버튼을 끈다.
+        owned는 옷장 보유 여부 표시일 뿐 추천 결과에는 영향이 없다.
       parameters:
         - { in: query, name: lat, schema: { type: number, example: 36.6283 } }
         - { in: query, name: lng, schema: { type: number, example: 127.4562 } }
@@ -183,7 +188,10 @@ paths:
     post:
       tags: [recommend]
       operationId: createFeedback
-      summary: A7 체감 피드백 (FR-09). 여러 번 보낼 수 있지만 포인트는 하루 한 번
+      summary: A7 체감 피드백과 개인 보정값 갱신 (FR-09). 한국 시간 기준 하루 1회, 20P
+      description: |
+        같은 날 두 번째 요청은 409 FEEDBACK_ALREADY_DONE.
+        band와 feel_temp_c는 필수다. 추천이 NONE이라 값이 null이면 400 INVALID_FIELD.
       requestBody:
         required: true
         content:
@@ -205,9 +213,10 @@ paths:
                 required: [feedback_offset_c, points_earned]
                 properties:
                   feedback_offset_c: { $ref: '#/components/schemas/FeedbackOffset' }
-                  points_earned: { type: integer, enum: [0, 20] }
+                  points_earned: { type: integer, enum: [20] }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /v1/closet:
     get:
@@ -279,10 +288,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [balance, entries]
+                required: [balance, history]
                 properties:
                   balance: { type: integer }
-                  entries:
+                  history:
                     type: array
                     items: { $ref: '#/components/schemas/PointEntry' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -359,6 +368,79 @@ paths:
                     items: { $ref: '#/components/schemas/Coupon' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /v1/requests:
+    post:
+      tags: [request]
+      operationId: createRequest
+      summary: A14 맞춤 요청 전송 (FR-19). 기준에 맞으면 자동 반영, 아니면 검토 대기 또는 거절
+      description: |
+        보정 폭과 주간 횟수는 request_rules 값을 따른다. auto_apply가 false이면 PENDING(검토 대기)으로 저장한다.
+        운영자가 사용을 끈 종류는 409 REQUEST_DISABLED, 주간 횟수를 넘으면 409 REQUEST_LIMIT_EXCEEDED이며,
+        이 요청도 REJECTED로 기록해 A15 목록에 남긴다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, request_type]
+              properties:
+                request_id: { type: string, format: uuid }
+                request_type: { $ref: '#/components/schemas/RequestType' }
+                message: { type: string, maxLength: 100, example: 겨울에 손발이 특히 시려요 }
+      responses:
+        '201':
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, request_offset_c]
+                properties:
+                  status: { type: string, enum: [AUTO_APPLIED, PENDING] }
+                  request_offset_c: { $ref: '#/components/schemas/RequestOffset' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [request]
+      operationId: listRequests
+      summary: A15 내가 보낸 맞춤 요청과 처리 상태 (FR-19)
+      description: remaining_this_week는 한국 시간 월요일 0시부터 센 남은 요청 횟수다.
+      responses:
+        '200':
+          description: 요청 목록과 종류별 남은 횟수
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request_offset_c, quota, items]
+                properties:
+                  request_offset_c: { $ref: '#/components/schemas/RequestOffset' }
+                  quota:
+                    type: array
+                    items:
+                      type: object
+                      required: [request_type, enabled, weekly_limit, remaining_this_week, guide_text]
+                      properties:
+                        request_type: { $ref: '#/components/schemas/RequestType' }
+                        enabled: { type: boolean }
+                        weekly_limit: { type: integer, minimum: 0, example: 2 }
+                        remaining_this_week: { type: integer, minimum: 0, example: 0 }
+                        guide_text: { type: string }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, request_type, status, reason_code, created_at]
+                      properties:
+                        id: { type: integer, format: int64, example: 61 }
+                        request_type: { $ref: '#/components/schemas/RequestType' }
+                        status: { $ref: '#/components/schemas/RequestStatus' }
+                        reason_code: { $ref: '#/components/schemas/RequestReason' }
+                        created_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /v1/admin/sensors:
     get:
       tags: [admin]
@@ -419,11 +501,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [user_id, balance, entries]
+                required: [user_id, balance, history]
                 properties:
                   user_id: { type: string, format: uuid }
                   balance: { type: integer }
-                  entries:
+                  history:
                     type: array
                     items: { $ref: '#/components/schemas/PointEntry' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -510,7 +592,7 @@ paths:
       security: [{ adminJwt: [] }]
       parameters:
         - { in: query, name: from, required: true, schema: { type: string, format: date, example: '2026-12-01' } }
-        - { in: query, name: to, required: true, schema: { type: string, format: date, example: '2026-12-13' } }
+        - { in: query, name: to, required: true, schema: { type: string, format: date, example: '2026-12-07' } }
       responses:
         '200':
           description: 날짜별 통계 (한국 시간 기준 날짜)
@@ -518,14 +600,139 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [days]
+                required: [daily]
                 properties:
-                  days:
+                  daily:
                     type: array
                     items: { $ref: '#/components/schemas/DailyStat' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/request-rules:
+    get:
+      tags: [admin]
+      operationId: adminListRequestRules
+      summary: B8 요청 종류별 판단 기준 (FR-20)
+      security: [{ adminJwt: [] }]
+      responses:
+        '200':
+          description: 판단 기준
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rules]
+                properties:
+                  rules:
+                    type: array
+                    items: { $ref: '#/components/schemas/RequestRule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/request-rules/{type}:
+    patch:
+      tags: [admin]
+      operationId: adminUpdateRequestRule
+      summary: B9 판단 기준 수정(사용 여부, 보정 폭, 주간 횟수, 자동 반영, 안내 문구) — 바꿀 항목만 보낸다 (FR-20)
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: type, required: true, schema: { $ref: '#/components/schemas/RequestType' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                enabled: { type: boolean }
+                delta_c: { $ref: '#/components/schemas/RequestOffset' }
+                weekly_limit: { type: integer, minimum: 0, example: 3 }
+                auto_apply: { type: boolean, example: false }
+                guide_text: { type: string }
+      responses:
+        '200':
+          description: 수정 후 기준
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestRule' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/admin/requests:
+    get:
+      tags: [admin]
+      operationId: adminListRequests
+      summary: B10 검토 대기 맞춤 요청 목록 (FR-20)
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: query, name: status, required: true, schema: { type: string, enum: [PENDING] } }
+      responses:
+        '200':
+          description: 요청 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, user_id, request_type, status, created_at]
+                      properties:
+                        id: { type: integer, format: int64, example: 57 }
+                        user_id: { type: string, format: uuid }
+                        request_type: { $ref: '#/components/schemas/RequestType' }
+                        message: { type: string, nullable: true }
+                        status: { $ref: '#/components/schemas/RequestStatus' }
+                        created_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/requests/{id}/review:
+    post:
+      tags: [admin]
+      operationId: adminReviewRequest
+      summary: B11 검토 대기 요청 승인 또는 반려 (FR-20)
+      description: |
+        승인하면 보정 폭을 사용자의 맞춤 요청 보정값에 더한다. 반려하면 상태를 REJECTED,
+        reason_code를 OPERATOR_REJECTED로 바꾼다. PENDING이 아닌 요청이면 409 REQUEST_ALREADY_REVIEWED.
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [APPROVE, REJECT] }
+      responses:
+        '200':
+          description: 처리됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, request_offset_c, reviewed_by]
+                properties:
+                  id: { type: integer, format: int64 }
+                  status: { type: string, enum: [APPROVED, REJECTED] }
+                  request_offset_c: { $ref: '#/components/schemas/RequestOffset' }
+                  reviewed_by: { type: string, example: admin@example.com }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /internal/jobs/sync:
     post:
@@ -578,10 +785,9 @@ components:
       bearerFormat: JWT
       description: Supabase Auth 관리자 계정의 JWT. 관리자 역할이 없으면 403
     jobSecret:
-      type: apiKey
-      in: header
-      name: X-Job-Secret
-      description: 정기 작업 비밀값 (헤더 이름은 [팀 확인])
+      type: http
+      scheme: bearer
+      description: 'Authorization: Bearer {JOB_SECRET}. Supabase Cron이 정기 작업 호출에 사용'
 
   schemas:
     BmiBand:
@@ -596,6 +802,11 @@ components:
     Style:
       type: string
       enum: [CASUAL, MINIMAL, STREET, SPORTY]
+      description: 사용자 선호 스타일
+    ClothStyle:
+      type: string
+      enum: [CASUAL, MINIMAL, STREET, SPORTY, COMMON]
+      description: 의복 스타일. 아우터는 4종 중 하나, 공용 상의·하의·소품은 COMMON
     Styles:
       type: array
       minItems: 1
@@ -615,6 +826,34 @@ components:
       maximum: 3.0
       multipleOf: 0.5
       example: -0.5
+    RequestOffset:
+      type: number
+      minimum: -1.0
+      maximum: 1.0
+      multipleOf: 0.5
+      example: -0.5
+    RequestType:
+      type: string
+      enum: [COLD_SENSITIVE, HOT_SENSITIVE]
+      description: COLD_SENSITIVE 추위를 많이 탐 / HOT_SENSITIVE 더위를 많이 탐
+    RequestStatus:
+      type: string
+      enum: [AUTO_APPLIED, PENDING, APPROVED, REJECTED]
+    RequestReason:
+      type: string
+      enum: [NONE, REQUEST_LIMIT_EXCEEDED, REQUEST_DISABLED, OPERATOR_REJECTED]
+    RequestRule:
+      type: object
+      required: [request_type, enabled, delta_c, weekly_limit, auto_apply, guide_text]
+      properties:
+        request_type: { $ref: '#/components/schemas/RequestType' }
+        enabled: { type: boolean }
+        delta_c: { $ref: '#/components/schemas/RequestOffset' }
+        weekly_limit: { type: integer, minimum: 0, example: 2 }
+        auto_apply: { type: boolean }
+        guide_text: { type: string, example: 추위를 많이 타는 사용자에게 체감 기온을 0.5℃ 낮게 적용한다 }
+        updated_by: { type: string, nullable: true, example: admin@example.com }
+        updated_at: { type: string, format: date-time, nullable: true }
     SensorFreshness:
       type: string
       enum: [FRESH, STALE, NO_DATA]
@@ -637,13 +876,14 @@ components:
             distance_m: { type: integer, nullable: true, example: 48 }
             temperature_c: { type: number, nullable: true, example: 3.10 }
             measured_at: { type: string, format: date-time, nullable: true }
-            from: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
+            source: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
         adjustments:
           type: object
-          required: [bmi_c, feedback_c]
+          required: [bmi_c, feedback_c, request_c]
           properties:
             bmi_c: { type: number, example: -1.0 }
             feedback_c: { type: number, example: -0.5 }
+            request_c: { type: number, example: 0.0 }
         feel_temp_c: { type: number, nullable: true, example: 1.60 }
         band: { allOf: [{ $ref: '#/components/schemas/Band' }], nullable: true }
         outfit:
@@ -674,7 +914,8 @@ components:
 
     CollectionRequest:
       type: object
-      required: [request_id, sensor_id, temperature_c, eco2_ppm, measured_at, rssi, lab_sent]
+      required: [request_id, sensor_id, temperature_c, eco2_ppm, measured_at, rssi]
+      description: 연구실 서버 전송 결과는 서버에 보내지 않고 앱의 수집 결과 화면(U5)에만 표시한다.
       properties:
         request_id: { type: string, format: uuid }
         sensor_id: { type: string, example: S12 }
@@ -682,12 +923,14 @@ components:
         eco2_ppm: { type: integer, minimum: 0, example: 612 }
         measured_at: { type: string, format: date-time, example: '2026-12-03T00:12:30Z' }
         rssi: { type: integer, maximum: 0, example: -67, description: dBm. -80 미만이면 422 WEAK_SIGNAL }
-        lab_sent: { type: boolean, description: 앱의 연구실 전송 성공 여부(기록만 함) }
     CollectionResult:
       type: object
-      required: [collection_id, band, feel_temp_c, points_earned, points_reason, today_collect_points, daily_cap, balance, new_items]
+      required: [collection_id, sensor_name, temperature_c, band, feel_temp_c, points_earned, points_reason, today_collect_points, daily_cap, balance, new_items]
+      description: points_reason이 SAME_SENSOR_WITHIN_HOUR 또는 DAILY_CAP이면 수집은 저장되고 points_earned만 0이다.
       properties:
         collection_id: { type: string, format: uuid }
+        sensor_name: { type: string, example: 사회과학대 입구 }
+        temperature_c: { type: number, example: 3.12 }
         band: { $ref: '#/components/schemas/Band' }
         feel_temp_c: { type: number, example: 1.62 }
         points_earned: { type: integer, enum: [0, 100] }
@@ -711,7 +954,7 @@ components:
         item_id: { type: string, example: coat_wool_01 }
         name: { type: string, example: 울 코트 }
         slot: { $ref: '#/components/schemas/Slot' }
-        style: { $ref: '#/components/schemas/Style' }
+        style: { $ref: '#/components/schemas/ClothStyle' }
         source: { type: string, enum: [DEFAULT, MILESTONE] }
     Wearing:
       type: object
@@ -724,11 +967,12 @@ components:
 
     PointEntry:
       type: object
-      required: [id, amount, reason, created_at]
+      required: [id, amount, reason, description, created_at]
       properties:
         id: { type: integer, format: int64 }
         amount: { type: integer, description: 차감은 음수, example: 100 }
-        reason: { type: string, enum: [COLLECT, FEEDBACK, REDEEM, REFUND] }
+        reason: { type: string, enum: [COLLECT, FEEDBACK, REDEEM] }
+        description: { type: string, example: 사회과학대 입구 센서 수집 }
         ref_id: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
 
@@ -792,7 +1036,7 @@ components:
         name: { type: string }
         temperature_c: { type: number, nullable: true }
         measured_at: { type: string, format: date-time, nullable: true }
-        from: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
+        source: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
         state: { $ref: '#/components/schemas/SensorFreshness' }
         collections_today: { type: integer, example: 14 }
     AdminUser:
@@ -842,8 +1086,12 @@ components:
                 - UNKNOWN_SENSOR
                 - NOT_FOUND
                 - REQUEST_ID_CONFLICT
+                - FEEDBACK_ALREADY_DONE
                 - INSUFFICIENT_POINTS
                 - OUT_OF_STOCK
+                - REQUEST_LIMIT_EXCEEDED
+                - REQUEST_DISABLED
+                - REQUEST_ALREADY_REVIEWED
                 - SENSOR_READ_FAIL
                 - WEAK_SIGNAL
                 - INTERNAL
@@ -875,7 +1123,7 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
           example: { error: { code: UNKNOWN_SENSOR, message: 등록되지 않은 센서입니다 } }
     Conflict:
-      description: REQUEST_ID_CONFLICT / INSUFFICIENT_POINTS / OUT_OF_STOCK
+      description: REQUEST_ID_CONFLICT / FEEDBACK_ALREADY_DONE / INSUFFICIENT_POINTS / OUT_OF_STOCK / REQUEST_LIMIT_EXCEEDED / REQUEST_DISABLED / REQUEST_ALREADY_REVIEWED
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
