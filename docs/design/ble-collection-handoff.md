@@ -1,4 +1,4 @@
-# BLE 수집 및 프로필 연동 초안
+# BLE 수집 및 프로필 연동 지침
 
 오경원 담당 범위는 시작 설정(U1), 스캔·업로드(U4), 설정(U10), 패킷 파싱과 연구실 전송이다. U4의 성공 데이터는 김동효 담당 U5에 전달한다. 박성호 담당 API 서버는 A6 검증·저장·포인트 적립을 수행한다.
 
@@ -27,6 +27,44 @@ A6 요청 예시의 시각은 형식 설명용이다. 실제로 보낼 때는 �
   "lab_sent": false
 }
 ```
+
+## 브랜치 준비
+
+- Android 구현은 [closet-app의 `feat/android-ble-onboarding`](https://github.com/kjh3291/closet-app/tree/feat/android-ble-onboarding)에 있다. 이 지침과 수용 테스트는 [closet-project의 `docs/ble-onboarding-acceptance`](https://github.com/kjh3291/closet-project/tree/docs/ble-onboarding-acceptance)에 있다.
+- 각자 저장소에서 `git fetch origin`으로 작업 브랜치를 확인한 뒤, 리뷰나 테스트는 해당 브랜치에서 진행한다. 기존 작업 브랜치에서는 먼저 커밋을 보존하고, 통합 기준 커밋을 팀과 맞춘 후 가져온다.
+- API 필드를 바꿔야 하면 [협업 규칙](../../CONTRIBUTING.md)의 순서대로 명세 PR → 서버 PR → 앱 PR을 진행한다. 앱·서버 연동 PR은 상대 담당을 리뷰어로 지정한다. 통합 이슈와 PR에는 검증에 사용한 앱·서버·명세 커밋을 함께 남긴다.
+
+## 담당자별 연결 지점
+
+| 담당 | 연결 지점 | 함께 확인할 내용 |
+| --- | --- | --- |
+| 오경원 · BLE | `SensorIntegration.DECODER`와 `LAB_TRANSPORT`를 실제 규격에 연결한다. 등록된 시험 센서의 ID와 정상·오류 패킷 예시를 공유한다. | 연구실 전송이 실패해도 A6는 `lab_sent: false`로 진행한다. 연구실 전송 제한은 최초 시도를 포함해 총 3초이며 재시도는 최대 3회다. |
+| 김동효 · Android UI | 앱의 `MainActivity.showUploadReceipt(CollectResult)`를 U5 화면으로 연결한다. 홈의 수집·설정 진입점은 기존 U4·U10 흐름으로 연결한다. | 201일 때만 U5로 이동한다. `sensorName`은 이름이 없으면 센서 ID로 표시한다. `labStatus`의 `SENT`, `FAILED`, `UNCONFIGURED`는 각각 완료, 실패, 설정 대기로 표시한다. 포인트와 새 의복은 `serverResponse()`의 `points_earned`, `points_reason`, `new_items`로 표시한다. |
+| 박성호 · API/DB | A1·A2·A3·A6를 구현한 뒤 시험용 HTTPS 서버 주소와 활성 센서 ID를 공유한다. | A1 201 토큰을 A2·A3·A6에서 재사용한다. 같은 요청 번호와 본문은 첫 응답과 같은 결과를 돌려주고 포인트는 한 번만 기록한다. 같은 번호에 다른 본문은 `409 REQUEST_ID_CONFLICT`다. |
+| 김재하 · 명세·통합 | 명세와 앱·서버 변경을 대조하고 아래 팀 확인 사항을 확정한다. | `lab_sent` 전송 순서, 센서 이름의 출처, U10 맞춤 요청 보정값을 확정한 뒤 공통 테스트 결과에 반영한다. |
+
+앱 담당자가 화면을 합칠 때는 한 앱의 권한 설정, 서버 주소, 익명 세션을 함께 사용한다. U5는 U4의 `CollectResult`를 받아 표시하고 A6를 다시 호출하지 않는다.
+
+## 연동 검증 순서
+
+12월 1일 확인 기준으로 [closet-server `main`](https://github.com/kjh3291/closet-server/tree/04ff09ddd6ff1d930c79a0a7d8ee65332e4ad7d6)과 [`develop`](https://github.com/kjh3291/closet-server/tree/8da1a528f539ad33808235c41651b4eb2979b163)에는 A1·A2·A3·A6 구현이 없다. 현재는 1단계를 진행하고, API 배포와 센서 규격 연결이 끝나면 2~4단계를 진행한다.
+
+1. **모의 서버로 화면과 계약 확인.** 명세 브랜치에서 `npx @stoplight/prism-cli mock api/openapi.yaml`을 실행한다. 앱 브랜치에서 `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug`로 빌드하고 에뮬레이터에 설치한다. 기본 주소는 `http://10.0.2.2:4010`이다. U1에서 설정을 저장한 뒤 **테스트 센서로 수집**과 U10을 확인한다. Prism은 요청과 응답 형식 점검용이다. 포인트 적립, 중복 저장, 실제 BLE 성공률은 다음 단계에서 확인한다.
+2. **시험 서버와 실제 센서 연결.** `./gradlew :app:assembleDebug -PclosetApiUrl=https://closet-staging.example.com`에서 예시 주소를 API 담당이 공유한 HTTPS 주소로 바꾼다. 주소는 호스트까지만 지정한다. 실제 센서 디코더를 연결한 앱으로 A1 → A2 → A3, 이어서 U4 → A6 → U5 순서로 확인한다.
+3. **오류와 재시도 확인.** A6 응답 유실을 재현한 뒤 앱의 **업로드 다시 시도**를 누른다. 앱 재시작을 포함해 UUID와 본문이 같고, 서버에 수집·포인트가 중복 기록되지 않는지 확인한다. 연구실 실패 또는 미설정인 경우에도 `lab_sent: false`가 전송되는지 확인한다. 미등록 센서, 오래된 패킷, 신호 약함, 인증 실패는 U4에서 확인한다.
+4. **기록 공유.** [수용 테스트 초안](../tests/ble-onboarding-acceptance.md)에 결과를 남긴다. 문제가 있으면 앱·서버·명세 커밋, 기기·Android 버전, 센서 ID, 발생 시각(UTC), 재현 순서, A6 요청 번호, HTTP 상태와 `error.code`를 공유한다. 인증 토큰·비밀키·키와 체중 원본은 기록에서 제외한다.
+
+## 오류가 발생했을 때
+
+| 증상 | 먼저 확인할 곳 |
+| --- | --- |
+| 모의 서버에 연결되지 않음 | Prism이 실행 중인지, 에뮬레이터용 기본 debug 빌드인지 확인한다. 별도 HTTPS 주소를 지정하면 테스트 센서 버튼이 숨겨진다. |
+| `401 UNAUTHORIZED` | A1에서 받은 익명 토큰이 같은 호스트의 A2·A3·A6에 Bearer로 들어가는지 확인한다. 앱은 인증 실패로 보류된 A6를 유지하므로 인증을 해결한 뒤 같은 요청을 다시 보낸다. |
+| `404 UNKNOWN_SENSOR` | 실제 센서 ID가 시험 DB에 활성 상태로 등록됐는지 확인한다. |
+| `400 STALE_PACKET` 또는 `422 WEAK_SIGNAL` | 측정 시각이 UTC인지, 앱과 서버 시계가 맞는지, RSSI가 -80 dBm 이상인지 확인한다. |
+| `409 REQUEST_ID_CONFLICT` | 같은 번호의 기존 요청과 센서값·시각·`lab_sent`가 달라진 지점을 비교한다. 재시도는 기존 본문 그대로 보내고, 새 수집에 새 번호를 사용한다. |
+| 네트워크 오류·`408`·`429`·`5xx` | 연결이나 서버 상태가 회복되면 **업로드 다시 시도**를 누른다. 보류된 본문을 다시 보내며 연구실 전송은 반복하지 않는다. |
+| `201`인데 0P 또는 U5 미표시 | 0P는 저장 성공이며 `points_reason`에 따라 안내한다. U5가 뜨지 않으면 `CollectResult` 전달과 A6 응답 필드를 확인한다. |
 
 ## 팀 확인 사항
 
