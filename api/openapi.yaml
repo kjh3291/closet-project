@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 캠퍼스 옷장 API
-  version: 0.3.1
+  version: 0.3.2
   description: |
     오픈소스개발프로젝트 3조 캠퍼스 옷장 API 명세. **이 파일이 API의 유일한 기준이다.**
     근거: 통합 설계 문서(2026-11-30, 최종 제출본) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
@@ -912,7 +912,7 @@ components:
       required: [slot, item_id, name, owned]
       properties:
         slot: { $ref: '#/components/schemas/Slot' }
-        item_id: { type: string, nullable: true, description: B6은 OUTER가 null일 수 있다, example: coat_wool_01 }
+        item_id: { type: string, nullable: true, description: "맞는 옷이 없으면 null(name도 null). 의복 22벌 기준 B4·B5·B6은 ACC가 null이고, OUTER는 모든 구간에 있다", example: coat_wool_01 }
         name: { type: string, nullable: true, example: 울 코트 }
         owned: { type: boolean }
 
