@@ -103,7 +103,7 @@ async function ac05(rewardId) {
 // AC-08 앞부분: 추위 요청을 주간 횟수보다 1번 더 보내면 마지막은 409 REQUEST_LIMIT_EXCEEDED
 async function ac08() {
   const token = await newUser();
-  const limit = Number(process.env.WEEKLY_LIMIT ?? 2); // 관리자 웹 M5에서 본 COLD_SENSITIVE 주간 횟수
+  const limit = Number(process.env.WEEKLY_LIMIT ?? 2); // 관리자 웹 M6에서 본 COLD_SENSITIVE 주간 횟수
   for (let i = 1; i <= limit + 1; i++) {
     const r = await call("POST", "/v1/requests", { token, body: { request_id: randomUUID(), request_type: "COLD_SENSITIVE" } });
     const last = i === limit + 1;
@@ -113,11 +113,11 @@ async function ac08() {
   }
   // 뒷부분: 운영자가 기준을 바꾸면 다음 요청부터 적용
   const rl = (await import("node:readline/promises")).createInterface({ input: process.stdin, output: process.stdout });
-  await rl.question("\n관리자 웹 M5(판단 기준)에서 추위 요청 주간 횟수를 1 올리고 저장한 뒤 Enter를 누르세요...");
+  await rl.question("\n관리자 웹 M6(판단 기준)에서 추위 요청 주간 횟수를 1 올리고 저장한 뒤 Enter를 누르세요...");
   rl.close();
   const after = await call("POST", "/v1/requests", { token, body: { request_id: randomUUID(), request_type: "COLD_SENSITIVE" } });
   check("기준을 바꾼 뒤 다음 요청 → 201", after.status === 201, `받은 값 ${after.status} ${after.data?.status ?? after.data?.error?.code ?? ""}`);
-  console.log("   끝나면 M5 주간 횟수를 원래 값으로 되돌린다");
+  console.log("   끝나면 M6 주간 횟수를 원래 값으로 되돌린다");
 }
 
 const [cmd, arg] = process.argv.slice(2);
