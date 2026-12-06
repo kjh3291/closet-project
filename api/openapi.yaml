@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 캠퍼스 옷장 API
-  version: 0.3.3
+  version: 0.3.4
   description: |
     오픈소스개발프로젝트 3조 캠퍼스 옷장 API 명세. **이 파일이 API의 유일한 기준이다.**
     근거: 통합 설계 문서(2026-11-30, 최종 제출본) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
@@ -529,6 +529,85 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [admin]
+      operationId: adminGrantPoints
+      summary: B12 사용자에게 포인트 지급 (운영자 보상·시연)
+      description: |
+        잔액에 바로 더한다. 원장 사유는 ADMIN, 사용자 내역 설명은 "운영자 지급 · <note>".
+        하루 적립 상한(수집)과 관계없다. 누가·언제·누구에게·왜 줬는지 서버에 기록한다.
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, note]
+              properties:
+                amount: { type: integer, minimum: 1, maximum: 10000, example: 1000 }
+                note: { $ref: '#/components/schemas/GrantNote' }
+      responses:
+        '201':
+          description: 지급됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, user_id, amount, balance]
+                properties:
+                  grant_id: { type: integer, format: int64 }
+                  user_id: { type: string, format: uuid }
+                  amount: { type: integer, example: 1000 }
+                  balance: { type: integer, description: 지급 후 잔액, example: 1050 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/admin/users/{id}/coupons:
+    post:
+      tags: [admin]
+      operationId: adminGrantCoupon
+      summary: B13 사용자에게 쿠폰 지급 (운영자 보상·시연)
+      description: |
+        A12 교환과 같은 쿠폰(코드·만료 규칙 동일)을 발급하되 포인트는 차감하지 않고 품목 재고만 1 줄인다.
+        판매 중지 품목도 줄 수 있다. 재고가 0이면 409 OUT_OF_STOCK. 앱 쿠폰함(A13)에 바로 보인다.
+      security: [{ adminJwt: [] }]
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reward_id, note]
+              properties:
+                reward_id: { type: integer, minimum: 1, example: 1 }
+                note: { $ref: '#/components/schemas/GrantNote' }
+      responses:
+        '201':
+          description: 지급됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, user_id, coupon_id, code, reward_name, expires_at]
+                properties:
+                  grant_id: { type: integer, format: int64 }
+                  user_id: { type: string, format: uuid }
+                  coupon_id: { type: string, format: uuid }
+                  code: { type: string, example: 7KQ2M9XA }
+                  reward_name: { type: string, example: 학생식당 아침밥 }
+                  expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /v1/admin/rewards:
     get:
@@ -985,13 +1064,23 @@ components:
         BOTTOM: { type: string, nullable: true }
         ACC: { type: string, nullable: true }
 
+    GrantNote:
+      type: string
+      minLength: 1
+      maxLength: 100
+      description: 지급 사유. 앞뒤 공백은 빼고 저장하며 사용자 포인트 내역 설명에도 보인다
+      example: 시연 보상
+
     PointEntry:
       type: object
       required: [id, amount, reason, description, created_at]
       properties:
         id: { type: integer, format: int64 }
         amount: { type: integer, description: 차감은 음수, example: 100 }
-        reason: { type: string, enum: [COLLECT, FEEDBACK, REDEEM] }
+        reason:
+          type: string
+          enum: [COLLECT, FEEDBACK, REDEEM, ADMIN]
+          description: ADMIN은 운영자 지급(B12). 모르는 값이 와도 앱은 description을 보여 주면 된다
         description: { type: string, example: 사회과학대 입구 센서 수집 }
         ref_id: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
