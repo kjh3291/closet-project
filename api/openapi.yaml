@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 캠퍼스 옷장 API
-  version: 0.3.5
+  version: 0.4.0
   description: |
     오픈소스개발프로젝트 3조 캠퍼스 옷장 API 명세. **이 파일이 API의 유일한 기준이다.**
     근거: 통합 설계 문서(2026-11-30, 최종 제출본) 5장. 문서와 다르면 이 파일을 먼저 고치는 PR을 올린다.
@@ -124,6 +124,16 @@ paths:
                   today_collect_points: { type: integer, example: 200 }
                   daily_cap: { type: integer, example: 300 }
                   today_feedback_done: { type: boolean, description: 오늘(한국 시간) 체감 피드백을 이미 보냈는지 }
+                  favorite_sensor_ids:
+                    type: array
+                    maxItems: 64
+                    uniqueItems: true
+                    example: [S4, S7, S21]
+                    description: |
+                      자주 가는 곳(A18로 저장, 저장한 순서). 지금 활성인 센서만 돌려주고 시험 센서(^S9[0-9]{2}$)는 뺀다.
+                      고르지 않았으면 빈 배열. 서버가 이 값을 읽지 못하면(칸이 아직 없거나 스키마 캐시 지연) 이 필드를 빼고 돌려준다(A3는 실패하지 않는다).
+                      앱은 이 필드가 없으면(읽기 실패 또는 서버를 되돌린 경우) 자주 가는 곳을 저장할 수 없는 서버로 보고 시작 3/3을 건너뛰며 A18을 부르지 않는다
+                    items: { type: string, pattern: '^S[0-9]{1,4}$' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /v1/me/student-id:
@@ -161,6 +171,47 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/me/places:
+    put:
+      tags: [user]
+      operationId: updateFavoritePlaces
+      summary: A18 자주 가는 곳 저장·해제 (FR-07 개인화)
+      description: |
+        개인화 추천(A4 `PERSONAL`)의 후보가 되는 센서를 통째로 바꾼다. 배열 순서는 그대로 저장한다. 빈 배열이면 해제.
+        검사 순서: 토큰(401) → 본문(400 INVALID_FIELD: 형식 ^S[0-9]{1,4}$, 중복, 64개 초과)
+        → 센서(404 UNKNOWN_SENSOR: 등록되지 않음·비활성·시험 센서 ^S9[0-9]{2}$. 하나라도 해당하면 아무것도 저장하지 않는다).
+        S9(9번)는 실제 센서라 저장된다. 위치 좌표는 저장하지 않는다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [favorite_sensor_ids]
+              properties:
+                favorite_sensor_ids:
+                  type: array
+                  maxItems: 64
+                  uniqueItems: true
+                  example: [S15, S4, S7]
+                  items: { type: string, pattern: '^S[0-9]{1,4}$' }
+      responses:
+        '200':
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [favorite_sensor_ids]
+                properties:
+                  favorite_sensor_ids:
+                    type: array
+                    example: [S15, S4, S7]
+                    items: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/auth/student-login:
     post:
@@ -216,8 +267,21 @@ paths:
       summary: A4 체감 기온과 옷 추천 (FR-07, FR-08, FR-10)
       description: |
         체감 기온 = 센서 기온 + BMI 보정 + 피드백 보정 + 맞춤 요청 보정.
-        300m 안 가장 가까운 유효 센서(NEAREST) → 없으면 캠퍼스 중앙값(CAMPUS_MEDIAN) → 없으면 NONE.
-        위치를 보내지 않으면 CAMPUS_MEDIAN. lat과 lng는 함께 보내거나 함께 빼야 하며, 하나만 보내면 400 INVALID_FIELD.
+        기준 기온은 서버 스위치 `RECOMMENDATION_MODEL`에 따라 두 방식 중 하나다(요청 모양은 같다).
+
+        **원래 방식** (스위치가 없거나 `nearest`·그 밖의 값): 300m 안 가장 가까운 유효 센서(NEAREST) → 없으면 캠퍼스 중앙값(CAMPUS_MEDIAN) → 없으면 NONE.
+        위치를 보내지 않으면 CAMPUS_MEDIAN. 응답에 `source.weighting`이 없다.
+
+        **개인화 가중 모델** (스위치 `personal`, 0.4.0):
+        1. 후보: 자주 가는 곳(A18) → 없으면 최근 30일(한국 날짜, 오늘 포함) 중 서로 다른 2일 이상 수집한 센서 → 둘 다 없으면 원래 방식, `weighting` null.
+           활성이 아닌 센서와 시험 센서(^S9[0-9]{2}$)는 후보에서 뺀다. 후보 경로에서는 위치를 쓰지 않는다(`distance_m` null)
+        2. 행동 가중 b = 1 + h + 0.2 × a (h: 지금 한국 시각 ±2시간 안에 그 센서에서 수집한 날 수, a: 그 센서에서 수집한 날 수. 횟수가 아니라 날 수)
+        3. 품질 가중 q = 1 − age / 120 (age: 측정 후 지난 분, 0~60으로 자름). 측정 1시간이 넘은 값은 쓰지 않는다
+        4. 기준 기온 = Σ(b·q·기온) / Σ(b·q), 소수 둘째 자리. 대표 센서(`sensor_id`·`name`·`measured_at`·`source`) = 무게가 가장 큰 센서(같으면 센서 번호 순)
+        후보는 있었지만 유효한 값이 하나도 없으면 원래 방식으로 계산하고 `weighting`을 fallback 모양(`fallback` FAVORITES_STALE·HISTORY_STALE, `used_count` 0, `contributors` [])으로 남긴다.
+        자주 가는 곳·수집 기록을 읽지 못하면 원래 방식 결과로 200(`weighting` 없음).
+
+        lat과 lng는 함께 보내거나 함께 빼야 하며, 하나만 보내면 400 INVALID_FIELD.
         NONE이면 feel_temp_c, band, outfit은 null이고 앱은 피드백 버튼을 끈다.
         owned는 옷장 보유 여부 표시일 뿐 추천 결과에는 영향이 없다.
       parameters:
@@ -1054,13 +1118,17 @@ components:
           type: object
           required: [type]
           properties:
-            type: { type: string, enum: [NEAREST, CAMPUS_MEDIAN, NONE] }
-            sensor_id: { type: string, nullable: true, example: S12 }
+            type:
+              type: string
+              enum: [NEAREST, CAMPUS_MEDIAN, PERSONAL, NONE]
+              description: PERSONAL은 개인화 가중 모델(0.4.0). 이전 앱은 모르는 값을 캠퍼스 중앙값으로 표시한다
+            sensor_id: { type: string, nullable: true, example: S12, description: PERSONAL이면 대표 센서(무게가 가장 큰 센서) }
             name: { type: string, nullable: true, example: 사회과학대 입구 }
-            distance_m: { type: integer, nullable: true, example: 48 }
-            temperature_c: { type: number, nullable: true, example: 3.10, description: "센서별 보정을 뺀 기온(공통 규칙)" }
+            distance_m: { type: integer, nullable: true, example: 48, description: PERSONAL이면 null(위치를 쓰지 않는다) }
+            temperature_c: { type: number, nullable: true, example: 3.10, description: "센서별 보정을 뺀 기온(공통 규칙). PERSONAL이면 가중 평균" }
             measured_at: { type: string, format: date-time, nullable: true }
             source: { allOf: [{ $ref: '#/components/schemas/DataFrom' }], nullable: true }
+            weighting: { $ref: '#/components/schemas/Weighting' }
         adjustments:
           type: object
           required: [bmi_c, feedback_c, request_c]
@@ -1075,6 +1143,49 @@ components:
           nullable: true
           items: { $ref: '#/components/schemas/OutfitItem' }
         message: { type: string, example: 아침저녁으로 쌀쌀해요. 코트에 목도리를 챙겨요. }
+    Weighting:
+      type: object
+      nullable: true
+      description: |
+        개인화 가중 모델의 설명(스위치 personal일 때만 키가 있다). 원래 방식에서는 키 자체가 없다.
+        null: 후보(자주 가는 곳·수집 기록)가 없어 원래 방식을 썼다.
+        fallback이 null이 아니면: 후보는 있었지만 유효한 값이 없어 원래 방식을 썼다(source.type은 NEAREST·CAMPUS_MEDIAN·NONE).
+      required: [model, basis, fallback, selected_count, used_count, contributors]
+      properties:
+        model: { type: string, enum: [personal-v1] }
+        basis: { type: string, enum: [FAVORITES, HISTORY], description: FAVORITES 자주 가는 곳 / HISTORY 수집 기록으로 찾은 곳 }
+        fallback: { type: string, nullable: true, enum: [FAVORITES_STALE, HISTORY_STALE, null] }
+        selected_count: { type: integer, minimum: 1, example: 3, description: 후보 센서 수(활성·시험 아닌 센서만) }
+        used_count: { type: integer, minimum: 0, example: 3, description: 그중 유효한 값(측정 1시간 이내)이 있어 계산에 쓴 센서 수 }
+        contributors:
+          type: array
+          description: 계산에 쓴 센서 전부, 비중 큰 순. 수집 날 수 원값은 내보내지 않는다(시간대별로 조회하면 위치가 드러나므로) — 이유 등급만
+          items: { $ref: '#/components/schemas/WeightingContributor' }
+      example:
+        model: personal-v1
+        basis: FAVORITES
+        fallback: null
+        selected_count: 3
+        used_count: 3
+        contributors:
+          - { sensor_id: S4, name: 4번, temperature_c: 11.0, weight_pct: 74, reason: OFTEN_NOW, age_min: 3 }
+          - { sensor_id: S7, name: 7번, temperature_c: 9.0, weight_pct: 17, reason: OTHER_TIMES, age_min: 3 }
+          - { sensor_id: S21, name: 21번, temperature_c: 8.0, weight_pct: 9, reason: SELECTED, age_min: 3 }
+    WeightingContributor:
+      type: object
+      required: [sensor_id, name, temperature_c, weight_pct, reason, age_min]
+      properties:
+        sensor_id: { type: string, example: S4 }
+        name: { type: string, example: 4번 }
+        temperature_c: { type: number, example: 11.0, description: 그 센서의 보정한 기온 }
+        weight_pct: { type: integer, minimum: 0, maximum: 100, example: 74, description: 비중(%). 합은 100(최대 나머지 방식) }
+        reason:
+          type: string
+          enum: [OFTEN_NOW, SOMETIMES_NOW, OTHER_TIMES, SELECTED]
+          description: |
+            OFTEN_NOW 이 시간대(±2시간)에 3일 이상 / SOMETIMES_NOW 이 시간대에 1~2일 /
+            OTHER_TIMES 다른 시간대에만 수집 / SELECTED 수집 기록 없이 골라서 들어옴
+        age_min: { type: integer, minimum: 0, example: 3, description: 측정 후 지난 분(반올림) }
     OutfitItem:
       type: object
       required: [slot, item_id, name, owned]
