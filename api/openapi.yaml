@@ -105,7 +105,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [user_id, student_id, bmi_band, styles, bmi_offset_c, feedback_offset_c, request_offset_c, balance, today_collect_points, daily_cap, today_feedback_done, favorite_sensor_ids]
+                required: [user_id, student_id, bmi_band, styles, bmi_offset_c, feedback_offset_c, request_offset_c, balance, today_collect_points, daily_cap, today_feedback_done]
                 properties:
                   user_id: { type: string, format: uuid }
                   student_id: { type: string, nullable: true, pattern: '^[0-9]{10}$', example: '2021040030', description: 학번(A16으로 등록, A17 로그인에 쓴다). 등록하지 않았으면 null }
@@ -131,8 +131,8 @@ paths:
                     example: [S4, S7, S21]
                     description: |
                       자주 가는 곳(A18로 저장, 저장한 순서). 지금 활성인 센서만 돌려주고 시험 센서(^S9[0-9]{2}$)는 뺀다.
-                      고르지 않았으면 빈 배열. 서버가 이 값을 읽지 못하면 빈 배열로 돌려준다(A3는 실패하지 않는다).
-                      앱은 이 필드가 아예 없으면(서버를 되돌린 경우) 자주 가는 곳 설정을 강제로 띄우지 않는다
+                      고르지 않았으면 빈 배열. 서버가 이 값을 읽지 못하면(칸이 아직 없거나 스키마 캐시 지연) 이 필드를 빼고 돌려준다(A3는 실패하지 않는다).
+                      앱은 이 필드가 없으면(읽기 실패 또는 서버를 되돌린 경우) 자주 가는 곳을 저장할 수 없는 서버로 보고 시작 3/3을 건너뛰며 A18을 부르지 않는다
                     items: { type: string, pattern: '^S[0-9]{1,4}$' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
